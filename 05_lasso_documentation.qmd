@@ -1,0 +1,456 @@
+---
+title: "Lasso regression for life satisfaction"
+subtitle: "How the model is fitted and what it shows"
+format:
+  pdf:
+    toc: true
+    number-sections: true
+    geometry: margin=2.5cm
+execute:
+  warning: false
+  message: false
+---
+
+This document explains the Lasso model for life satisfaction (`stflife`,
+0--10) in Estonia, Latvia and Lithuania (ESS rounds 9--11). The model is fitted
+in `scripts/05_lasso.R`, which also saves the figures, the coefficients, the
+test metrics and the test predictions used in the group comparison. This
+document does not fit the cross-validation again: the fitting code is shown,
+and the results are read from the saved model in `data/lasso_model.rds`. Only
+two small checks are run here (an unpenalized refit and the interaction
+check), because they are not saved by the script. This document does not
+write any files.
+
+To render it, run `01_clean.R`, `03_train_test_split.R` and `05_lasso.R`
+first, then `quarto render scripts/05_lasso_documentation.qmd`.
+
+# Setup
+
+The code runs from the repository root, so the paths are the same as in the
+R scripts.
+
+```{r setup}
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+```
+
+```{r packages}
+library(dplyr)
+library(glmnet)
+```
+
+The train and test sets come from `03_train_test_split.R`. Missing predictor
+values are already filled there (median or most common category from the train
+set), and the `imputed` column marks the filled rows.
+
+```{r data}
+train <- readRDS("data/ess_train.rds")
+test  <- readRDS("data/ess_test.rds")
+model <- readRDS("data/lasso_model.rds")
+cv_lasso <- model$lasso
+
+c(train = nrow(train), test = nrow(test))
+```
+
+# Predictors, design matrix and cross-validation
+
+The model uses the same 22 predictors as the other group models, as defined in
+`03_train_test_split.R`. Age is used as a number (`agea`).
+
+```{r predictors}
+predictors <- c("agea", "female", "hincfel", "activity_grp", "health", "sclmeet",
+                "partner", "trstprl", "rlgdgr", "eisced", "domicil", "russian_home",
+                "inprdsc", "sclact", "hhmmb", "ppltrst", "stfeco", "stfhlth",
+                "aesfdrk", "ever_unemployed", "cntry", "round")
+```
+
+`glmnet` does not take a formula, it needs a numeric matrix. Numeric
+predictors stay as they are. Each category of the three factors (main
+activity, country and round) gets its own 0/1 column, so there is **no
+reference category**. With a reference category the penalty would depend on
+which category we chose as the reference; this way the Lasso itself decides
+which categories need their own effect. The categories are taken from the
+train set (saved with the model), so the test set gets exactly the same
+columns. This gives 30 columns.
+
+```{r xmatrix}
+cat_levels <- model$cat_levels
+cat_vars   <- names(cat_levels)
+
+make_x <- function(df) {
+  df <- as.data.frame(df[predictors])
+  for (v in predictors) {
+    if (v %in% cat_vars) {
+      df[[v]] <- factor(df[[v]], levels = cat_levels[[v]], ordered = FALSE)
+    } else {
+      df[[v]] <- as.numeric(df[[v]])
+    }
+  }
+  dummies <- lapply(df[cat_vars], contrasts, contrasts = FALSE)
+  model.matrix(~ ., data = df, contrasts.arg = dummies)[, -1]
+}
+
+x_train <- make_x(train)
+x_test  <- make_x(test)
+y_train <- train$stflife
+stopifnot(identical(colnames(x_train), model$x_columns),
+          identical(colnames(x_test), colnames(x_train)),
+          nrow(x_test) == nrow(test))
+
+dim(x_train)
+cat_levels
+```
+
+The penalty is chosen with 10-fold cross-validation. The folds come from the
+`fold` column made in `03_train_test_split.R`, so the Lasso is tuned on the
+same folds as the other group models. `glmnet` takes them directly as
+`foldid`: for each fold, the whole Lasso path is fitted on the other nine
+folds and tested on the one left out.
+
+```{r folds}
+table(train$fold)
+```
+
+# Lasso
+
+## Method
+
+Lasso (Least Absolute Shrinkage and Selection Operator) is a linear regression
+with a penalty on the size of the coefficients. Instead of only minimising the
+squared errors, as OLS does, it minimises
+
+$$
+\frac{1}{2\sum_i w_i}\sum_{i} w_i \left(y_i - \beta_0 - x_i^\top \beta\right)^2
++ \lambda \sum_{j=1}^{p} |\beta_j| ,
+$$
+
+where $w_i$ is the survey weight (`anweight`) and $\lambda \ge 0$ sets how
+strong the penalty is. Important properties:
+
+- **Shrinkage and selection.** The absolute-value (L1) penalty pulls all
+  coefficients towards 0, and the weak ones become **exactly 0**, so the
+  variable drops out of the model. This is the difference from ridge
+  regression (squared penalty), which shrinks coefficients but never sets them
+  to 0. `alpha = 1` in `glmnet` means Lasso, `alpha = 0` would be ridge.
+- **The role of $\lambda$.** With $\lambda = 0$ the model is the same as
+  weighted OLS. As $\lambda$ grows, more coefficients become 0, and at the
+  largest value only the intercept (the weighted mean) is left.
+- **Standardization.** The penalty compares coefficients with each other, so
+  the predictors must be on the same scale. `glmnet` standardizes every column
+  (with the weights) before fitting and returns the coefficients on the
+  original scale. Age in years and 0/1 dummies are therefore penalized fairly.
+- **The intercept is not penalized.**
+- **Weights.** The fit and the cross-validation error both use `anweight`.
+  Unlike some other methods, Lasso with weights is fast (less than a second
+  for the whole cross-validation).
+- **Path.** `glmnet` fits the model for a whole sequence of $\lambda$ values
+  at once (the Lasso path), from the value where all coefficients are 0
+  downwards, and stops early when the fit barely improves.
+
+One tuning parameter is chosen by cross-validation:
+
+- `lambda.min`: the $\lambda$ with the lowest cross-validation error. This is
+  **the model used in the project** and in the group comparison.
+- `lambda.1se`: the largest $\lambda$ whose error is within one standard error
+  of the lowest, which gives a simpler model. It is only kept as a check.
+
+```{r lasso-fit, eval = FALSE}
+set.seed(2026)
+cv_lasso <- cv.glmnet(x_train, y_train,
+                      weights = train$anweight,
+                      alpha = 1,
+                      foldid = train$fold,
+                      type.measure = "mse")
+```
+
+## Choosing lambda
+
+```{r lasso-cv}
+i_min <- which(cv_lasso$lambda == cv_lasso$lambda.min)
+i_1se <- which(cv_lasso$lambda == cv_lasso$lambda.1se)
+
+#cv rmse and its se (se of the mse turned into se of the rmse, delta method)
+rmse_cv <- function(cv, i) sqrt(cv$cvm[i])
+se_cv   <- function(cv, i) cv$cvsd[i] / (2 * sqrt(cv$cvm[i]))
+
+idx <- c(i_min, i_1se, 1)
+cv_tab <- data.frame(
+  model    = c("lambda.min (used)", "lambda.1se (check)", "only intercept"),
+  lambda   = cv_lasso$lambda[idx],
+  position = idx,
+  nonzero  = unname(cv_lasso$nzero[idx]),
+  RMSE_cv  = rmse_cv(cv_lasso, idx),
+  SE_cv    = se_cv(cv_lasso, idx))
+knitr::kable(cv_tab, digits = 4, row.names = FALSE)
+
+length(cv_lasso$lambda)
+range(cv_lasso$lambda)
+```
+
+The plot shows the cross-validation error (weighted MSE) for every $\lambda$.
+The numbers on top are how many coefficients are not 0, the dashed lines are
+`lambda.min` (left) and `lambda.1se` (right).
+
+```{r lasso-cv-plot, fig.height = 4.5}
+plot(cv_lasso)
+```
+
+Every line in the path plot is one coefficient. Reading from right to left,
+the coefficients enter the model one by one as the penalty gets weaker.
+
+```{r lasso-path, fig.height = 4.5}
+plot(cv_lasso$glmnet.fit, xvar = "lambda")
+abline(v = log(c(cv_lasso$lambda.min, cv_lasso$lambda.1se)), lty = 2)
+```
+
+The path has `r length(cv_lasso$lambda)` values of $\lambda$, from 0.997
+(only the intercept) down to 0.0018, because `glmnet` stopped when the fit no
+longer improved. The lowest cross-validation error is at $\lambda$ = 0.0024,
+the 66th value, near the weak end of the path. There 27 of the 30 columns
+have a non-zero coefficient, and the cross-validation RMSE is 1.804 (SE
+0.015), compared with 2.238 for a model with only the intercept. The error
+curve is very flat at its lowest part: the simpler `lambda.1se` model
+($\lambda$ = 0.067) keeps 16 columns and its error is only slightly higher
+(1.817).
+
+## Coefficients
+
+The coefficients are on the original scale: the change in predicted life
+satisfaction (0--10) for one unit more of the predictor, holding the others
+constant. To compare the importance of predictors on different scales (age in
+years, 0--10 ratings, 0/1 dummies), the standardized coefficient multiplies
+each coefficient by the weighted standard deviation of its column (the same
+standardization `glmnet` uses inside). This is the variable importance of the
+Lasso.
+
+```{r coefs}
+w   <- train$anweight / sum(train$anweight)
+wsd <- apply(x_train, 2, function(x) sqrt(sum(w * (x - sum(w * x))^2)))
+
+b <- as.matrix(coef(cv_lasso, s = "lambda.min"))[, 1]
+coefs <- data.frame(term = names(b)[-1], coef = b[-1], std_coef = b[-1] * wsd,
+                    row.names = NULL)
+
+b[1]   #intercept
+knitr::kable(coefs %>% filter(coef != 0) %>% arrange(desc(abs(std_coef))),
+             digits = 4, row.names = FALSE)
+
+#set to exactly 0 by the lasso
+coefs$term[coefs$coef == 0]
+```
+
+```{r coef-plot, fig.height = 7, fig.width = 7}
+imp <- coefs %>% filter(coef != 0) %>% arrange(abs(std_coef))
+par(mar = c(5, 11, 3, 2))
+barplot(imp$std_coef, names.arg = imp$term, horiz = TRUE, las = 1, cex.names = 0.7,
+        col = ifelse(imp$std_coef > 0, "steelblue", "tomato"),
+        xlab = "Standardized coefficient (points per 1 sd)")
+abline(v = 0)
+```
+
+Because every category has its own column, the three columns set to 0 are one
+category of each factor: working (main activity), Estonia (country) and round
+10. They are not "unimportant": they became the baseline that the Lasso
+chose, and the other categories of the same factor are read against them.
+For example, unemployed people are compared with working people, and Latvia
+and Lithuania with Estonia.
+
+## How much does the Lasso shrink?
+
+At `lambda.min` the penalty is weak. To see how much the coefficients were
+shrunk, the same 27 columns are refitted without a penalty (weighted OLS) and
+compared with the Lasso coefficients.
+
+```{r shrinkage}
+keep <- coefs$term[coefs$coef != 0]
+ols  <- lm(y_train ~ x_train[, keep], weights = train$anweight)
+b_ols <- setNames(coef(ols)[-1], keep)
+stopifnot(!anyNA(b_ols))
+
+shrink <- data.frame(term = keep, lasso = b[keep], unpenalized = b_ols,
+                     shrink_pct = 100 * (1 - b[keep] / b_ols), row.names = NULL) %>%
+  arrange(desc(abs(lasso)))
+knitr::kable(shrink, digits = 4, row.names = FALSE)
+median(shrink$shrink_pct)
+```
+
+The coefficients of the ten strongest predictors are shrunk by less than 2%
+(median over all 27: 2.2%). Only the
+smallest ones lose more, for example education (24%), round 9 (22%) and the
+"other" activity group (43%), which are close to 0 anyway. The data
+contain about 10,000 respondents and only 30 columns, so the model has little
+room to overfit and the cross-validation chose a weak penalty. In practice the
+Lasso at `lambda.min` gives almost the same model as weighted OLS, with three
+categories set to 0.
+
+## Interactions with country and round
+
+To check whether the predictors work the same way in each country and round,
+the Lasso was also fitted with all interactions between country or round and
+every other predictor (174 columns), on the same folds. The Lasso can set the
+unnecessary interactions to 0. This check takes a few seconds and is not saved
+by the script.
+
+```{r interactions}
+d  <- as.data.frame(train[predictors])
+ct <- lapply(d[cat_vars], contrasts, contrasts = FALSE)
+others <- setdiff(predictors, c("cntry", "round"))
+f_int  <- as.formula(paste("~", paste(predictors, collapse = " + "),
+                           "+ (cntry + round):(", paste(others, collapse = " + "), ")"))
+x_int  <- model.matrix(f_int, d, contrasts.arg = ct)[, -1]
+
+set.seed(2026)
+cv_int <- cv.glmnet(x_int, y_train, weights = train$anweight, alpha = 1,
+                    foldid = train$fold, type.measure = "mse")
+
+k <- which(cv_int$lambda == cv_int$lambda.min)
+int_tab <- data.frame(
+  model   = c("main effects (used)", "with interactions"),
+  columns = c(ncol(x_train), ncol(x_int)),
+  nonzero = unname(c(cv_lasso$nzero[i_min], cv_int$nzero[k])),
+  RMSE_cv = c(rmse_cv(cv_lasso, i_min), rmse_cv(cv_int, k)),
+  SE_cv   = c(se_cv(cv_lasso, i_min), se_cv(cv_int, k)))
+knitr::kable(int_tab, digits = 4, row.names = FALSE)
+
+#largest interactions kept
+b_int <- as.matrix(coef(cv_int, s = "lambda.min"))[, 1]
+b_int <- b_int[grepl(":", names(b_int)) & b_int != 0]
+round(head(b_int[order(-abs(b_int))], 6), 3)
+```
+
+With interactions the cross-validation RMSE goes from 1.804 to 1.797. The
+gain (0.007) is smaller than the standard error of the cross-validation
+error (0.015), while the model needs 77 non-zero terms instead of 27. The
+largest interactions kept are about unemployment (larger negative effects in
+Latvia and in round 9), but they are not stable enough to improve prediction.
+The final Lasso therefore uses main effects only, which suggests that the
+main factors work similarly across the three countries and rounds.
+
+## The simpler model (lambda.1se)
+
+The `lambda.1se` model is not used in the project. It is reported only to
+show which predictors matter most when the penalty is stronger.
+
+```{r one-se}
+b1 <- as.matrix(coef(cv_lasso, s = "lambda.1se"))[, 1][-1]
+names(b1)[b1 != 0]
+names(b1)[b1 == 0]
+```
+
+With a stronger penalty the model keeps 16 columns: satisfaction with the
+economy, income, health, satisfaction with health services, partner, meeting
+friends, unemployment, trust in people, round 11, gender, social activity,
+safety after dark, religiosity, confidants, trust in parliament and
+Lithuania. Age, education, household size, type of area, Russian at home,
+earlier unemployment, the other activity groups, Latvia and round 9 drop out.
+
+# Test set
+
+The test set is used only once, to compare the final models. All metrics are
+weighted with `anweight`, the same as in the other model scripts. Lasso is a
+linear model, so its predictions can go outside the 0--10 scale; they are cut
+to 0--10.
+
+```{r test}
+wmetrics <- function(obs, pred, w) {
+  c(RMSE     = sqrt(sum(w * (obs - pred)^2) / sum(w)),
+    MAE      = sum(w * abs(obs - pred)) / sum(w),
+    Rsquared = 1 - sum(w * (obs - pred)^2) /
+                   sum(w * (obs - weighted.mean(obs, w))^2))
+}
+
+pred_raw <- as.vector(predict(cv_lasso, newx = x_test, s = "lambda.min"))
+range(pred_raw)
+sum(pred_raw > 10 | pred_raw < 0)
+pred_lasso <- pmin(pmax(pred_raw, 0), 10)
+
+pred_1se <- as.vector(predict(cv_lasso, newx = x_test, s = "lambda.1se"))
+pred_1se <- pmin(pmax(pred_1se, 0), 10)
+fit_train <- as.vector(predict(cv_lasso, newx = x_train, s = "lambda.min"))
+cc <- !test$imputed
+
+y_test <- test$stflife
+w_test <- test$anweight
+res <- rbind(
+  `Lasso (test)`           = wmetrics(y_test, pred_lasso, w_test),
+  `Lasso (train)`          = wmetrics(y_train, fit_train, train$anweight),
+  `Lasso (complete cases)` = wmetrics(y_test[cc], pred_lasso[cc], w_test[cc]),
+  `Lasso 1se (check)`      = wmetrics(y_test, pred_1se, w_test))
+knitr::kable(res, digits = 4)
+sum(cc)
+```
+
+Only 4 of the 2,537 test predictions were above 10 (the highest was 10.35),
+and none was below 0. On the test set the Lasso reached a weighted RMSE of
+1.782, MAE of 1.361 and R² of 0.379. The test RMSE is close to the
+cross-validation RMSE (1.804), and the R² on the train set (0.358) is not
+higher than on the test set, so there is no sign of overfitting. On the 2,287
+test respondents without filled-in values, the results are almost the same
+(RMSE 1.791, R² 0.373), so filling in missing predictors does not change the
+performance.
+
+Each box shows the predictions for the people who gave that answer. The red
+line is a perfect prediction. The model predicts very low answers too high and
+very high answers too low: it pulls predictions towards the middle of the
+scale.
+
+```{r obs-pred, fig.height = 4.5, fig.width = 6}
+boxplot(pred_lasso ~ test$stflife, at = sort(unique(test$stflife)),
+        xlim = c(-0.5, 10.5), ylim = c(0, 10),
+        xlab = "Observed", ylab = "Predicted", main = "Lasso: Obs vs Pred")
+abline(0, 1, col = "red", lty = 2)
+```
+
+# Residual checks
+
+The Lasso gives no p-values, so normal residuals are not needed; the checks
+only look for clear patterns. The residuals vs fitted plot shows diagonal
+stripes because life satisfaction is a whole number from 0 to 10. The blue
+line is close to 0 in the middle and bends down at the ends: people with the
+lowest and the highest predictions are on average a bit less satisfied than
+predicted, a small sign that some effects are not exactly linear. The QQ plot
+shows a long left tail: some people with very low satisfaction are predicted
+much too high.
+
+```{r residuals, fig.height = 4.5, fig.width = 9}
+res_train <- y_train - fit_train
+par(mfrow = c(1, 2))
+plot(fit_train, res_train, pch = 16, cex = 0.4, col = rgb(0, 0, 0, 0.25),
+     xlab = "Fitted", ylab = "Residual", main = "Residuals vs fitted")
+abline(h = 0, col = "red", lty = 2)
+lines(lowess(fit_train, res_train), col = "blue", lwd = 2)
+qqnorm(res_train, pch = 16, cex = 0.4, main = "Normal QQ plot of residuals")
+qqline(res_train, col = "red", lty = 2)
+```
+
+# Summary
+
+Lasso is a linear regression with an L1 penalty that shrinks the coefficients
+and sets the weak ones to exactly 0, so it selects the predictors itself. The
+penalty $\lambda$ was chosen with 10-fold cross-validation on the shared folds,
+and both the fit and the error were weighted with the survey weights. The
+selected model ($\lambda$ = 0.0024) keeps 27 of the 30 columns; the three set
+to 0 (working, Estonia, round 10) serve as the baseline categories. The penalty
+is weak: compared with an unpenalized refit, the ten strongest coefficients are
+shrunk by less than 2%, so the Lasso confirms that the linear model with all
+predictors does not overfit. On the test set it reached a weighted RMSE of
+1.782, MAE of 1.361 and R² of 0.379, close to the cross-validation RMSE
+(1.804).
+
+The most important predictors were satisfaction with the economy (+0.25 per
+point), feeling about household income (−0.61 per step towards finding it
+very difficult) and self-rated health (−0.44 per step towards very bad
+health), followed by satisfaction with health services (+0.08 per point),
+living with a partner (+0.33), meeting friends (+0.10 per step), unemployment
+(−0.63 compared with working), trust in people (+0.05 per point), round 11
+(+0.28 compared with round 10) and being female (+0.26). Age (+0.002 per
+year), education, household size and type of area have coefficients close to
+0, and the stronger `lambda.1se` penalty removes them completely. Once these
+factors are held constant, Latvia is 0.17 points above and Lithuania 0.14
+points below Estonia; the Lasso has no separate indicator for the Latvian
+self-completion survey in round 10. Allowing the effects to differ by country
+and round did not improve the cross-validation error beyond its standard
+error, so the main factors work similarly across the three countries and
+rounds. The model overestimates very low and underestimates very high
+satisfaction. The strong role of satisfaction with the economy should be
+interpreted with caution, as it may partly reflect a general tendency to
+answer positively.
