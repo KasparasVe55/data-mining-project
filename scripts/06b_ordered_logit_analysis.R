@@ -14,7 +14,9 @@
 #         data/ess_baltic_clean.rds (survey design, step 8),
 #         outputs/tables/ologit_check_robustness.csv (06c, optional, to check step 9)
 # output: outputs/tables/ologit_final_coefficients.csv (step 9a, the final M3
-#         on all data, design-based ORs), everything else printed only
+#         on all data, design-based ORs), outputs/tables/ologit_gaps.csv
+#         (step 9b, % with 8+ by country and age, M1 vs M3), everything else
+#         printed only
 # packages: dplyr, MASS, survey
 #   install.packages(c("dplyr", "survey"))  # MASS comes with R
 # runs several minutes (mostly the simulations in step 9b)
@@ -444,9 +446,12 @@ caF <- function(var, values) {
   rbind(cbind(model = "M1", scenario_probs(m1F, s1F, dF, var, values)),
         cbind(model = "M3", scenario_probs(m3F, s3F, dF, var, values)))
 }
+gaps <- rbind(caF("cntry", levels(dF$cntry)), caF("age5", levels(dF$age5)))
 cat("\n9b. Country and age, M1 (round and mode only) vs M3 (all variables):\n")
-print(rbind(caF("cntry", levels(dF$cntry)), caF("age5", levels(dF$age5))),
-      digits = 3, row.names = FALSE)
+print(gaps, digits = 3, row.names = FALSE)
+# saved for the report (Table A9), P8/lo/hi = % with 8+ and 95% simulation interval
+write.csv(mutate(gaps, across(c(P8, lo, hi), ~ round(.x, 1)), score = round(score, 2)),
+          "outputs/tables/ologit_gaps.csv", row.names = FALSE)
 
 cat("\nCountry and age ORs, M1 vs M3 (design-based CI):\n")
 print(merge(svy_table(s1F, m1F)[, c("term", "OR", "lo", "hi", "p")],
