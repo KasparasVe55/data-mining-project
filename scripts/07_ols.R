@@ -1,6 +1,6 @@
 # OLS regression for life satisfaction (stflife)
-# input:  ess_baltic_R9-R11_train.rds (with fold column), ess_baltic_R9-R11_test.rds,
-#         ess_baltic_R9-R11_clean.rds (full data, has psu_id and strat_id)
+# input:  data/ess_train.rds (with fold column), data/ess_test.rds (from 03_train_test_split.R),
+#         data/ess_baltic_clean.rds (full data, has psu_id and strat_id, from 01_clean.R)
 # output: outputs/figures/models/ols_*.png
 #         outputs/tables/ols_*.csv
 #         outputs/predictions/ols_test.csv (test predictions, for comparing all models)
@@ -19,9 +19,9 @@ predictors <- c("agea", "female", "hincfel", "activity_grp", "health", "sclmeet"
                 "inprdsc", "sclact", "hhmmb", "ppltrst", "stfeco", "stfhlth",
                 "aesfdrk", "ever_unemployed", "cntry", "round")
 
-train_file <- "ess_baltic_R9-R11_train.rds"
-test_file  <- "ess_baltic_R9-R11_test.rds"
-full_file  <- "ess_baltic_R9-R11_clean.rds"
+train_file <- "data/ess_train.rds"
+test_file  <- "data/ess_test.rds"
+full_file  <- "data/ess_baltic_clean.rds"
 
 fig_dir  <- "outputs/figures/models"
 tab_dir  <- "outputs/tables"

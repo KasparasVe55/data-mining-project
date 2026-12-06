@@ -62,7 +62,7 @@ colnames(x_train)
 #weights = anweight, so the fit and the cv error are weighted like the report
 #glmnet standardizes the columns itself before the penalty (age in years and 0/1 dummies
 #are treated fairly), coefficients come back on the original scale
-#only main effects: country/round interactions were tried in cv (cv rmse 1.797 vs 1.804),
+#only main effects: country/round interactions were tried in cv (cv rmse 1.797 vs 1.804, see 3c),
 #the gain was smaller than 1 se and needed 77 terms instead of 27, so not worth it
 set.seed(2026)
 cv_lasso <- cv.glmnet(x_train, y_train,
@@ -130,6 +130,46 @@ barplot(imp$std_coef, names.arg = imp$term, horiz = TRUE, las = 1, cex.names = 0
         main = "Lasso: coefficients at lambda.min")
 abline(v = 0)
 dev.off()
+
+
+#3b. how much does the lasso shrink? (printed only, reported in the methods section)
+#the same nonzero columns refitted without a penalty (weighted ols) and compared with the lasso
+keep  <- names(coef_min)[-1][coef_min[-1] != 0]
+ols   <- lm(y_train ~ x_train[, keep], weights = train$anweight)
+b_ols <- setNames(coef(ols)[-1], keep)
+stopifnot(!anyNA(b_ols))
+shrink <- data.frame(term = keep, lasso = coef_min[keep], unpenalized = b_ols,
+                     std_coef = coef_min[keep] * wsd[keep],
+                     shrink_pct = 100 * (1 - coef_min[keep] / b_ols), row.names = NULL) %>%
+  arrange(desc(abs(std_coef)))            #strongest first, by the standardized coefficient from 3.
+print(shrink, digits = 3)                 #the ten strongest are shrunk by less than 2%
+median(shrink$shrink_pct)
+
+
+#3c. interactions with country and round (printed only, reported in the methods section)
+#all interactions between country or round and every other predictor, same folds
+#the lasso can set the unnecessary ones to 0
+rmse_cv <- function(cv, i) sqrt(cv$cvm[i])
+se_cv   <- function(cv, i) cv$cvsd[i] / (2 * sqrt(cv$cvm[i]))   #se of the cv rmse (delta method)
+
+d_int  <- as.data.frame(train[predictors])
+ct     <- lapply(d_int[cat_vars], contrasts, contrasts = FALSE)
+others <- setdiff(predictors, c("cntry", "round"))
+f_int  <- as.formula(paste("~", paste(predictors, collapse = " + "),
+                           "+ (cntry + round):(", paste(others, collapse = " + "), ")"))
+x_int  <- model.matrix(f_int, d_int, contrasts.arg = ct)[, -1]
+
+set.seed(2026)
+cv_int <- cv.glmnet(x_int, y_train, weights = train$anweight, alpha = 1,
+                    foldid = train$fold, type.measure = "mse")
+
+k <- which(cv_int$lambda == cv_int$lambda.min)
+data.frame(model   = c("main effects (used)", "with interactions"),
+           columns = c(ncol(x_train), ncol(x_int)),
+           nonzero = unname(c(cv_lasso$nzero[i_min], cv_int$nzero[k])),
+           RMSE_cv = c(rmse_cv(cv_lasso, i_min), rmse_cv(cv_int, k)),
+           SE_cv   = c(se_cv(cv_lasso, i_min), se_cv(cv_int, k)))
+#gain smaller than 1 se and many more terms, so only main effects are used
 
 
 #4. results on the test set
