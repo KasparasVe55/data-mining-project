@@ -1,7 +1,8 @@
 # Comparison of all models on the test set
 # run 03_train_test_split.R first, working directory = repo folder
 # input:  data/ess_test.rds, outputs/predictions/*_test.csv (one file per model,
-#         columns idno, cntry, essround and pred_<model>)
+#         columns idno, cntry, essround and pred_<model>),
+#         outputs/tables/{ologit,ols}_{coefficients,final_coefficients}.csv (for 5.)
 # output: outputs/tables/model_comparison.csv (weighted test metrics)
 #         outputs/tables/model_pairwise.csv (bootstrap differences between models)
 #         outputs/figures/models/model_comparison.pdf
@@ -130,6 +131,22 @@ axis(2, at = seq_along(ord), labels = sub("^pred_", "", pred_cols[ord]), las = 1
 dev.off()
 
 
-# 5. save
+# 5. do the ordinal logit and OLS give the same effects? (printed only, reported in the results)
+# correlation of the 51 coefficients, matched by term; the scales differ
+# (log odds vs points on 0-10), so only the pattern is compared, not the size
+coef_cor <- function(suffix) {
+  o <- read.csv(paste0("outputs/tables/ologit_", suffix, ".csv"))
+  o <- o[o$type == "coefficient", c("term", "coef")]
+  l <- read.csv(paste0("outputs/tables/ols_", suffix, ".csv"))
+  l <- l[l$term != "(Intercept)", c("term", "estimate")]
+  m <- merge(o, l, by = "term")
+  stopifnot(nrow(m) == nrow(o), nrow(m) == nrow(l))   # every term in both models
+  c(terms = nrow(m), correlation = cor(m$coef, m$estimate))
+}
+round(rbind(train_fit = coef_cor("coefficients"),          # the models compared above
+            all_data  = coef_cor("final_coefficients")), 3) # final fits, as a check
+
+
+# 6. save
 write.csv(performance, "outputs/tables/model_comparison.csv", row.names = FALSE)
 write.csv(pairwise, "outputs/tables/model_pairwise.csv", row.names = FALSE)
